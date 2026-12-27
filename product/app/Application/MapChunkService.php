@@ -8,11 +8,13 @@ use App\Domain\Secretary\SecretaryDemographicPolicy;
 use App\Domain\Secretary\SecretarySkillCatalog;
 use App\Models\BuriedTreasure;
 use App\Models\MapCell;
+use App\Models\MapChunk;
 use App\Models\MapSpace;
 use App\Models\Nation;
 use App\Models\NationCapital;
 use App\Services\MapCellPresenter;
 use DomainException;
+use Illuminate\Database\Eloquent\Collection;
 
 final class MapChunkService
 {
@@ -29,37 +31,7 @@ final class MapChunkService
     /** @return array<string, mixed> */
     public function present(MapSpace $mapSpace, int $chunkX, int $chunkY, ?int $viewerNationId): array
     {
-        $chunk = $mapSpace->chunks()->where('chunk_x', $chunkX)->where('chunk_y', $chunkY)->first();
-        $cells = MapCell::query()
-            ->where('map_space_id', $mapSpace->id)
-            ->where('chunk_x', $chunkX)
-            ->where('chunk_y', $chunkY)
-            ->with([
-                'terrain',
-                'facility',
-                'monumentDefinition',
-                'monumentDesign',
-                'ownerNation:id,nation_number,name,capital_name',
-                'ship.nation:id,nation_number,name',
-                'ship.rulesetVersion:id,settings',
-                'monsterOccupancy.monster.definition',
-            ])
-            ->orderBy('y')
-            ->orderBy('x')
-            ->get();
-
-        if ($chunk !== null) {
-            $expected = $mapSpace->currentBounds()->cellCountWithinChunk($chunkX, $chunkY);
-            if ($expected === 0 || $cells->count() !== $expected) {
-                throw new DomainException(
-                    "MapSpace {$mapSpace->id} chunk ({$chunkX}, {$chunkY}) violates completed current-bounds coverage.",
-                );
-            }
-        } elseif ($cells->isNotEmpty()) {
-            throw new DomainException(
-                "MapSpace {$mapSpace->id} chunk ({$chunkX}, {$chunkY}) has cells without completion metadata.",
-            );
-        }
+        [$mapSpace, $chunk, $cells] = $this->readChunk($mapSpace, $chunkX, $chunkY);
 
         $world = $mapSpace->world()->with('rulesetVersion')->firstOrFail();
         $rulesetSettings = $world->rulesetVersion->settings;
@@ -146,5 +118,49 @@ final class MapChunkService
             'state' => $chunk === null ? 'empty' : 'generated',
             'cells' => $presentedCells,
         ];
+    }
+
+    /** @return array{MapSpace, MapChunk|null, Collection<int, MapCell>} */
+    private function readChunk(MapSpace $mapSpace, int $chunkX, int $chunkY): array
+    {
+        for ($attempt = 0; ; $attempt++) {
+            $chunk = $mapSpace->chunks()->where('chunk_x', $chunkX)->where('chunk_y', $chunkY)->first();
+            $cells = MapCell::query()
+                ->where('map_space_id', $mapSpace->id)
+                ->where('chunk_x', $chunkX)
+                ->where('chunk_y', $chunkY)
+                ->with([
+                    'terrain',
+                    'facility',
+                    'monumentDefinition',
+                    'monumentDesign',
+                    'ownerNation:id,nation_number,name,capital_name',
+                    'ship.nation:id,nation_number,name',
+                    'ship.rulesetVersion:id,settings',
+                    'monsterOccupancy.monster.definition',
+                ])
+                ->orderBy('y')
+                ->orderBy('x')
+                ->get();
+
+            $bounds = $mapSpace->currentBounds();
+            $expected = $bounds->cellCountWithinChunk($chunkX, $chunkY);
+            $failure = match (true) {
+                $chunk !== null && ($expected === 0 || $cells->count() !== $expected) => "MapSpace {$mapSpace->id} chunk ({$chunkX}, {$chunkY}) violates completed current-bounds coverage.",
+                $chunk === null && $cells->isNotEmpty() => "MapSpace {$mapSpace->id} chunk ({$chunkX}, {$chunkY}) has cells without completion metadata.",
+                default => null,
+            };
+            if ($failure === null) {
+                return [$mapSpace, $chunk, $cells];
+            }
+            // Route model binding and the following reads can straddle an
+            // atomic expansion. Retry only a changed published bounds value;
+            // real coverage corruption under unchanged bounds still fails.
+            $latest = $attempt === 0 ? $mapSpace->fresh() : null;
+            if (! $latest instanceof MapSpace || $bounds->equals($latest->currentBounds())) {
+                throw new DomainException($failure);
+            }
+            $mapSpace = $latest;
+        }
     }
 }

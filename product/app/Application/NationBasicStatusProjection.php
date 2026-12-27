@@ -42,44 +42,9 @@ final class NationBasicStatusProjection
      */
     public function forNation(Nation $nation): array
     {
-        $world = $nation->world()->with('rulesetVersion')->firstOrFail();
-        $rulesetSettings = $world->rulesetVersion->settings;
-        $foodTotals = $this->foodTotals([$nation->id]);
-        $status = [
-            'total_population' => (int) $nation->territoryCells()->sum('population'),
-            'territory_cell_count' => $nation->territoryCells()->count(),
-            'owned_land_cells' => $this->landArea->forNation($nation),
-            'food_total_tons' => $foodTotals[$nation->id] ?? 0,
-            'farm_capacity_people' => 0,
-            'factory_capacity_people' => 0,
-            'mine_capacity_people' => 0,
-        ];
-        $definitions = FacilityDefinition::query()
-            ->whereIn('key', array_keys(self::FACILITY_STATUS_FIELDS))
-            ->get()
-            ->keyBy('id');
-        $groups = MapCell::query()
-            ->selectRaw('facility_definition_id, facility_scale, COUNT(*) AS aggregate')
-            ->where('owner_nation_id', $nation->id)
-            ->whereIn('facility_definition_id', $definitions->modelKeys())
-            ->groupBy('facility_definition_id', 'facility_scale')
-            ->get();
-        foreach ($groups as $group) {
-            $definition = $definitions->get((int) $group->facility_definition_id);
-            if (! $definition instanceof FacilityDefinition || $group->facility_scale === null) {
-                throw new \DomainException('Facility has incomplete workforce capacity state.');
-            }
-            $field = self::FACILITY_STATUS_FIELDS[$definition->key];
-            $status[$field] += $this->facilityCapacities->capacityPeople(
-                $definition,
-                (int) $group->facility_scale,
-                $this->facilityRanks->maximumScale($rulesetSettings, $definition),
-            ) * (int) $group->getRawOriginal('aggregate');
-        }
-        $status['farm_capacity_people'] += $this->undergroundBenefits->farmCapacityBonus($nation->id);
-        $status['factory_capacity_people'] += $this->undergroundBenefits->factoryCapacityBonus($nation->id);
+        $world = $nation->world()->firstOrFail();
 
-        return $status;
+        return $this->projectForNationIds($world, [$nation->id])[$nation->id];
     }
 
     /**
@@ -96,43 +61,15 @@ final class NationBasicStatusProjection
      */
     public function forWorld(World $world, Collection $nations): array
     {
-        $nationIds = $nations->modelKeys();
-        if ($nationIds === []) {
-            return [];
-        }
-
-        $cellsByNation = MapCell::query()
-            ->whereIn('owner_nation_id', $nationIds)
-            ->with('facility')
-            ->orderBy('id')
-            ->get()
-            ->groupBy('owner_nation_id');
-        $areas = $this->landArea->forWorld($world);
-        $foodTotals = $this->foodTotals($nationIds);
-        $undergroundCapacityBonuses = $this->undergroundBenefits->workforceCapacityBonuses($nationIds);
-        $rulesetSettings = $world->rulesetVersion()->firstOrFail()->settings;
-        $projection = [];
-
-        foreach ($nations as $nation) {
-            $projection[$nation->id] = $this->project(
-                $cellsByNation->get($nation->id, collect()),
-                $areas[$nation->id] ?? 0,
-                $foodTotals[$nation->id] ?? 0,
-                $rulesetSettings,
-            );
-            $projection[$nation->id]['farm_capacity_people'] +=
-                $undergroundCapacityBonuses[$nation->id]['farm_capacity_people'];
-            $projection[$nation->id]['factory_capacity_people'] +=
-                $undergroundCapacityBonuses[$nation->id]['factory_capacity_people'];
-        }
-
-        return $projection;
+        return $this->projectForNationIds($world, $nations->modelKeys());
     }
 
     /**
-     * @param  iterable<int, MapCell>  $cells
-     * @param  array<string, mixed>  $rulesetSettings
-     * @return array{
+     * Both a single nation and the world ranking use the same aggregates.
+     * Only grouped rows cross the database boundary, not every owned MapCell.
+     *
+     * @param  list<int>  $nationIds
+     * @return array<int, array{
      *     total_population: int,
      *     territory_cell_count: int,
      *     owned_land_cells: int,
@@ -140,39 +77,62 @@ final class NationBasicStatusProjection
      *     farm_capacity_people: int,
      *     factory_capacity_people: int,
      *     mine_capacity_people: int
-     * }
+     * }>
      */
-    private function project(
-        iterable $cells,
-        int $ownedLandCells,
-        int $foodTotalTons,
-        array $rulesetSettings,
-    ): array {
-        $status = [
-            'total_population' => 0,
-            'territory_cell_count' => 0,
-            'owned_land_cells' => $ownedLandCells,
-            'food_total_tons' => $foodTotalTons,
-            'farm_capacity_people' => 0,
-            'factory_capacity_people' => 0,
-            'mine_capacity_people' => 0,
-        ];
-
-        foreach ($cells as $cell) {
-            $status['total_population'] += (int) $cell->population;
-            $status['territory_cell_count']++;
-            $facility = $cell->facility;
-            $field = $facility === null ? null : (self::FACILITY_STATUS_FIELDS[$facility->key] ?? null);
-            if ($field !== null) {
-                $status[$field] += $this->facilityCapacities->capacityPeople(
-                    $facility,
-                    (int) $cell->facility_scale,
-                    $this->facilityRanks->maximumScale($rulesetSettings, $facility),
-                );
-            }
+    private function projectForNationIds(World $world, array $nationIds): array
+    {
+        if ($nationIds === []) {
+            return [];
         }
 
-        return $status;
+        $areas = $this->landArea->forNationIds($world, $nationIds);
+        $foodTotals = $this->foodTotals($nationIds);
+        $undergroundCapacityBonuses = $this->undergroundBenefits->workforceCapacityBonuses($nationIds);
+        $rulesetSettings = $world->rulesetVersion()->firstOrFail()->settings;
+        $projection = [];
+
+        foreach ($nationIds as $nationId) {
+            $projection[$nationId] = [
+                'total_population' => 0,
+                'territory_cell_count' => 0,
+                'owned_land_cells' => $areas[$nationId] ?? 0,
+                'food_total_tons' => $foodTotals[$nationId] ?? 0,
+                'farm_capacity_people' => $undergroundCapacityBonuses[$nationId]['farm_capacity_people'],
+                'factory_capacity_people' => $undergroundCapacityBonuses[$nationId]['factory_capacity_people'],
+                'mine_capacity_people' => 0,
+            ];
+        }
+
+        $definitions = FacilityDefinition::query()
+            ->whereIn('key', array_keys(self::FACILITY_STATUS_FIELDS))
+            ->get()
+            ->keyBy('id');
+        $groups = MapCell::query()
+            ->selectRaw('owner_nation_id, facility_definition_id, facility_scale, COUNT(*) AS cell_count, SUM(population) AS population_total')
+            ->whereIn('owner_nation_id', $nationIds)
+            ->groupBy('owner_nation_id', 'facility_definition_id', 'facility_scale')
+            ->get();
+        foreach ($groups as $group) {
+            $nationId = (int) $group->owner_nation_id;
+            $count = (int) $group->getRawOriginal('cell_count');
+            $projection[$nationId]['total_population'] += (int) $group->getRawOriginal('population_total');
+            $projection[$nationId]['territory_cell_count'] += $count;
+            $definition = $definitions->get((int) $group->facility_definition_id);
+            if (! $definition instanceof FacilityDefinition) {
+                continue;
+            }
+            if ($group->facility_scale === null) {
+                throw new \DomainException('Facility has incomplete workforce capacity state.');
+            }
+            $field = self::FACILITY_STATUS_FIELDS[$definition->key];
+            $projection[$nationId][$field] += $this->facilityCapacities->capacityPeople(
+                $definition,
+                $group->facility_scale,
+                $this->facilityRanks->maximumScale($rulesetSettings, $definition),
+            ) * $count;
+        }
+
+        return $projection;
     }
 
     /**
