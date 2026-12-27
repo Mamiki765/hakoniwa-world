@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Application\MapChunkService;
 use App\Application\MapSpaceCoveragePreflight;
 use App\Application\NationCreationService;
 use App\Application\OceanWorldGenerator;
@@ -80,6 +81,17 @@ final class WorldExpansionServiceTest extends TestCase
 
         $this->assertNotSame($beforeRevision, $expanded->boundsRevision());
         $this->assertSame($target->revision(), $expanded->boundsRevision());
+        // A GET can bind the old MapSpace immediately before a completed
+        // expansion becomes visible to the following chunk/cell queries.
+        $chunks = app(MapChunkService::class);
+        $freshChunk = $chunks->present($expanded, 3, 3, null);
+        $this->assertSame('generated', $freshChunk['state']);
+        $this->assertCount($target->cellCountWithinChunk(3, 3), $freshChunk['cells']);
+        $staleChunk = $chunks->present($mapSpace, 3, 3, null);
+        $this->assertSame(
+            [...$freshChunk, 'cells' => $freshChunk['cells']->all()],
+            [...$staleChunk, 'cells' => $staleChunk['cells']->all()],
+        );
         app(MapSpaceCoveragePreflight::class)->assertComplete($expanded);
         $this->addToAssertionCount(1);
 

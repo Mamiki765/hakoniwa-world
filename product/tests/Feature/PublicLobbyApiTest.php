@@ -47,6 +47,11 @@ class PublicLobbyApiTest extends TestCase
         $first->update(['money' => 62728]);
         $second->update(['money' => 700]);
         $this->placeScaleFacilities($second);
+        // Repeated identical-scale cells must contribute separately, and the
+        // two nations' grouped totals must not be mixed.
+        $this->placeScaleFacilities($first, ['farm', 'farm']);
+        $firstFarm = FacilityDefinition::query()->where('key', 'farm')->sole();
+        $firstFarmCapacity = 2 * $firstFarm->initial_scale * $firstFarm->scale_unit_people;
         $secondArea = app(NationLandAreaCalculator::class)->forNation($second);
         foreach ([100, 200] as $turn) {
             NationAward::query()->create([
@@ -111,6 +116,7 @@ class PublicLobbyApiTest extends TestCase
             ->assertJsonPath('data.0.factory_capacity_people', 30000)
             ->assertJsonPath('data.0.mine_capacity_people', 5000)
             ->assertJsonPath('data.1.money_bucket', '62000')
+            ->assertJsonPath('data.1.farm_capacity_people', $firstFarmCapacity)
             ->assertJsonPath('data.0.survival_turns', 0)
             ->assertJsonPath('data.0.finance_only_turns', 2000)
             ->assertJsonPath('data.0.activity_status', 'finance_only');
@@ -123,9 +129,18 @@ class PublicLobbyApiTest extends TestCase
             $this->assertStringNotContainsString($privateField, $rankingBody);
         }
         $this->assertStringNotContainsString('source_metadata', $rankingBody);
-        $this->getJson("/api/v1/public/nations/{$second->id}")
-            ->assertOk()
-            ->assertJsonMissingPath('data.achievements');
+        $statusFields = [
+            'total_population', 'territory_cell_count', 'owned_land_cells', 'food_total_tons',
+            'farm_capacity_people', 'factory_capacity_people', 'mine_capacity_people',
+        ];
+        foreach ($ranking->json('data') as $rankedNation) {
+            $detail = $this->getJson("/api/v1/public/nations/{$rankedNation['id']}")
+                ->assertOk()
+                ->assertJsonMissingPath('data.achievements');
+            foreach ($statusFields as $field) {
+                $detail->assertJsonPath("data.{$field}", $rankedNation[$field]);
+            }
+        }
 
         MapCell::query()->where('owner_nation_id', $first->id)->orderBy('id')->firstOrFail()->update(['population' => 1500]);
         app(SecretaryProfileService::class)->updateBiography($firstUser, '', '', true, false);
@@ -540,12 +555,12 @@ class PublicLobbyApiTest extends TestCase
         $this->assertFalse($publicDecoy['within_viewer_visibility']);
     }
 
-    /** @param array<int, array<string, mixed>> $cells @return array<string, mixed> */
-    private function placeScaleFacilities(Nation $nation): void
+    /** @param list<string> $facilityKeys */
+    private function placeScaleFacilities(Nation $nation, array $facilityKeys = ['farm', 'factory', 'mine']): void
     {
         $cells = MapCell::query()->where('owner_nation_id', $nation->id)
-            ->whereNull('facility_definition_id')->limit(3)->get();
-        foreach (['farm', 'factory', 'mine'] as $index => $facilityKey) {
+            ->whereNull('facility_definition_id')->limit(count($facilityKeys))->orderBy('id')->get();
+        foreach ($facilityKeys as $index => $facilityKey) {
             $cell = $cells[$index]->fresh(['terrain', 'facility']);
             app(MapCellStateService::class)->transitionTerrain(
                 $cell,
